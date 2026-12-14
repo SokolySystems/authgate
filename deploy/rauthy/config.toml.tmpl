@@ -1,0 +1,41 @@
+# Rauthy 0.38 configuration for authgate.
+# Rendered by scripts/render-config.sh into the state directory; placeholders like @@PUB_URL@@ are
+# filled from the environment and from secrets generated on this machine. Never commit the
+# rendered file.
+
+[bootstrap]
+# First admin account. Its password comes from BOOTSTRAP_ADMIN_PASSWORD_PLAIN (container env),
+# only on the very first start against an empty data directory.
+admin_email = "@@ADMIN_EMAIL@@"
+
+[cluster]
+# Single node. Rauthy's embedded Hiqlite still needs a node id and raft/api secrets.
+node_id = 1
+nodes = ["1 localhost:8100 localhost:8200"]
+secret_raft = "@@SECRET_RAFT@@"
+secret_api = "@@SECRET_API@@"
+
+[email]
+# Leave smtp_url out until a mail provider exists: Rauthy refuses to start with smtp_url set
+# and no username (seen on 0.38.3).
+@@SMTP_BLOCK@@smtp_from = "@@SMTP_FROM@@"
+
+[encryption]
+# keys = ["<id>/<base64 of 32 random bytes>"]; key_active must name one of them.
+keys = ["@@ENC_KEY_ID@@/@@ENC_KEY@@"]
+key_active = "@@ENC_KEY_ID@@"
+
+[events]
+email = "@@ADMIN_EMAIL@@"
+
+[server]
+# Local: scheme http, pub_url localhost:<port>. Behind a TLS proxy: scheme http inside,
+# pub_url = the public host, proxy_mode = true.
+scheme = "http"
+pub_url = "@@PUB_URL@@"
+proxy_mode = @@PROXY_MODE@@
+
+[webauthn]
+# Passkeys are bound to rp_id; changing it later invalidates every registered passkey.
+rp_id = "@@RP_ID@@"
+rp_origin = "@@RP_ORIGIN@@"
