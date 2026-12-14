@@ -73,6 +73,22 @@ struct OidcAuthTests {
         #expect(try await session.accessToken() == "a2")
     }
 
+    @Test("Signing out during a refresh keeps the user signed out")
+    func signOutDuringRefresh() async throws {
+        let client = OidcClient(settings: Self.settings) { _ in
+            try await Task.sleep(nanoseconds: 100_000_000)
+            return Self.tokenResponse(["access_token": "a1", "expires_in": 600, "refresh_token": "r1"])
+        }
+        let store = MemoryStore("r0")
+        let session = OidcSession(client: client, store: store)
+        let pending = Task { try await session.accessToken() }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        await session.signOut()
+        await #expect(throws: OidcError.notSignedIn) { try await pending.value }
+        #expect(store.token == nil)
+        #expect(!session.isSignedIn)
+    }
+
     @Test("A rejected refresh token signs the user out")
     func deadRefreshToken() async {
         let client = OidcClient(settings: Self.settings) { _ in Self.tokenResponse(["error": "invalid_grant"], status: 400) }

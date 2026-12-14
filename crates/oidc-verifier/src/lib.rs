@@ -34,8 +34,9 @@ pub struct OidcConfig {
     pub issuer: String,
     /// JWKS URL.
     pub jwks_url: String,
-    /// Required `aud` member (the app's client id).
-    pub audience: String,
+    /// Accepted `aud` values: one per client that may call (iPad app, web app, …). A token
+    /// passes when its `aud` contains any of them.
+    pub audiences: Vec<String>,
     /// Accepted signature algorithms.
     pub algorithms: Vec<Algorithm>,
     /// Clock skew allowance for `exp` / `nbf`.
@@ -49,7 +50,7 @@ impl fmt::Debug for OidcConfig {
         f.debug_struct("OidcConfig")
             .field("issuer", &self.issuer)
             .field("jwks_url", &self.jwks_url)
-            .field("audience", &self.audience)
+            .field("audiences", &self.audiences)
             .field("algorithms", &self.algorithms)
             .field("denied_subjects", &self.denied_subjects.len())
             .finish()
@@ -81,11 +82,17 @@ pub enum OidcFailure {
 pub struct OidcSubject {
     /// Rauthy user id (`sub`).
     pub subject: String,
+    /// The account's email, only when the token marks it verified (`email_verified: true`).
+    pub verified_email: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Claims {
     sub: String,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    email_verified: Option<bool>,
 }
 
 struct KeyCache {
@@ -206,7 +213,10 @@ impl OidcVerifier {
         }
         let mut validation = Validation::new(alg);
         validation.set_issuer(&[self.config.issuer.as_str()]);
-        validation.set_audience(&[self.config.audience.as_str()]);
+        if self.config.audiences.is_empty() {
+            return Err(OidcFailure::Rejected);
+        }
+        validation.set_audience(&self.config.audiences);
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         validation.validate_nbf = true;
         validation.leeway = self.config.leeway_secs;
@@ -222,8 +232,13 @@ impl OidcVerifier {
         {
             return Err(OidcFailure::Revoked);
         }
+        let verified_email = match (data.claims.email, data.claims.email_verified) {
+            (Some(email), Some(true)) => Some(email),
+            _ => None,
+        };
         Ok(OidcSubject {
             subject: data.claims.sub,
+            verified_email,
         })
     }
 }
@@ -268,7 +283,7 @@ mod tests {
         let auth = OidcVerifier::new(OidcConfig {
             issuer: ISS.to_owned(),
             jwks_url: "http://127.0.0.1:9/jwks".to_owned(),
-            audience: AUD.to_owned(),
+            audiences: vec![AUD.to_owned(), "flightdeck-web".to_owned()],
             algorithms: vec![Algorithm::EdDSA],
             leeway_secs: 0,
             denied_subjects: denied.iter().map(|s| (*s).to_owned()).collect(),
@@ -310,9 +325,47 @@ mod tests {
         assert_eq!(
             f.auth.authenticate(&headers(&t)).await,
             Ok(OidcSubject {
-                subject: "user-1".into()
+                subject: "user-1".into(),
+                verified_email: None
             })
         );
+    }
+
+    #[tokio::test]
+    async fn accepts_any_configured_audience() {
+        let f = fixture(&[]);
+        for aud in [
+            json!([AUD]),
+            json!("flightdeck-web"),
+            json!(["other", "flightdeck-web"]),
+        ] {
+            let t = token(
+                &f,
+                "k1",
+                json!({"iss": ISS, "aud": aud, "sub": "user-1", "exp": now() + 300}),
+            );
+            assert!(f.auth.authenticate(&headers(&t)).await.is_ok(), "aud {aud}");
+        }
+    }
+
+    #[tokio::test]
+    async fn email_only_when_verified() {
+        let f = fixture(&[]);
+        let base = json!({"iss": ISS, "aud": AUD, "sub": "u", "exp": now() + 300, "email": "a@example.test"});
+        let mut verified = base.clone();
+        verified["email_verified"] = json!(true);
+        let got = f
+            .auth
+            .authenticate(&headers(&token(&f, "k1", verified)))
+            .await
+            .unwrap();
+        assert_eq!(got.verified_email.as_deref(), Some("a@example.test"));
+        let got = f
+            .auth
+            .authenticate(&headers(&token(&f, "k1", base)))
+            .await
+            .unwrap();
+        assert_eq!(got.verified_email, None);
     }
 
     #[tokio::test]
