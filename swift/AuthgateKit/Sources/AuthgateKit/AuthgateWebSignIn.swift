@@ -16,11 +16,15 @@ public final class AuthgateWebSignIn: NSObject, ASWebAuthenticationPresentationC
         let client = OidcClient(settings: settings)
         let request = client.makeAuthorizationRequest()
         let callback: URL = try await withCheckedThrowingContinuation { cont in
-            let s = ASWebAuthenticationSession(
-                url: request.url,
-                callback: .customScheme(settings.redirectUri.scheme ?? "")
-            ) { url, error in
+            let scheme = settings.redirectUri.scheme ?? ""
+            let done: ASWebAuthenticationSession.CompletionHandler = { url, error in
                 if let url { cont.resume(returning: url) } else { cont.resume(throwing: error ?? OidcError.missingCode) }
+            }
+            let s: ASWebAuthenticationSession
+            if #available(iOS 17.4, macOS 14.4, *) {
+                s = ASWebAuthenticationSession(url: request.url, callback: .customScheme(scheme), completionHandler: done)
+            } else {
+                s = ASWebAuthenticationSession(url: request.url, callbackURLScheme: scheme, completionHandler: done)
             }
             // Keep Safari's Rauthy session, so a later sign-in is one Face ID.
             s.prefersEphemeralWebBrowserSession = false
