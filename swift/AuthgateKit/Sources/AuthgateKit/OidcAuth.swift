@@ -198,6 +198,9 @@ public actor OidcSession {
     private let store: any OidcRefreshTokenStore
     private var current: OidcTokens?
     private var refreshing: Task<OidcTokens, Error>?
+    /// Bumped by every sign-in and sign-out: a refresh that started before one must not write
+    /// its (rotated) refresh token back afterwards.
+    private var epoch: UInt64 = 0
     /// Refresh when the access token has less than this left.
     static let refreshMargin: TimeInterval = 60
 
@@ -209,11 +212,17 @@ public actor OidcSession {
     public nonisolated var isSignedIn: Bool { store.load() != nil }
 
     public func signedIn(with tokens: OidcTokens) {
+        epoch &+= 1
+        install(tokens)
+    }
+
+    private func install(_ tokens: OidcTokens) {
         current = tokens
         if let r = tokens.refreshToken { store.save(r) }
     }
 
     public func signOut() {
+        epoch &+= 1
         current = nil
         refreshing?.cancel()
         refreshing = nil
@@ -238,20 +247,23 @@ public actor OidcSession {
         guard let refreshToken = current?.refreshToken ?? store.load() else { throw OidcError.notSignedIn }
         let client = client
         let task = Task { try await client.refresh(refreshToken, now: now) }
+        let started = epoch
         refreshing = task
-        defer { refreshing = nil }
+        defer { if epoch == started { refreshing = nil } }
         do {
             let tokens = try await task.value
+            // Signed out (or in again) while the request was in flight: drop the result.
+            guard epoch == started else { throw OidcError.notSignedIn }
             // Rauthy rotates refresh tokens; keep the old one if none came back.
             let kept = OidcTokens(
                 accessToken: tokens.accessToken, accessTokenExpiry: tokens.accessTokenExpiry,
                 refreshToken: tokens.refreshToken ?? refreshToken, idToken: tokens.idToken
             )
-            signedIn(with: kept)
+            install(kept)
             return kept.accessToken
         } catch let OidcError.tokenEndpoint(status, _) where (400...499).contains(status) {
             // The refresh token is dead (expired, revoked, or the user was disabled).
-            signOut()
+            if epoch == started { signOut() }
             throw OidcError.notSignedIn
         }
     }

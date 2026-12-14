@@ -36,7 +36,8 @@ key_active = "@@ENC_KEY_ID@@"
 email = "@@ADMIN_EMAIL@@"
 
 [lifetimes]
-# Rauthy's default is 2d: an app unused for two days asks for sign-in again.
+# REFRESH_TOKEN_LIFETIME (render-config default 30d; Rauthy default 2d): how long an unused
+# app stays signed in (whether a refresh extends it depends on rotation: not yet verified).
 refresh_token_lifetime = "@@REFRESH_TOKEN_LIFETIME@@"
 
 [server]

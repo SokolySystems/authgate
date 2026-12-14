@@ -27,7 +27,10 @@ state="${AUTHGATE_STATE:?set AUTHGATE_STATE to the state directory}"
 : "${TRUSTED_PROXIES:=}"                       # e.g. 127.0.0.1/32 behind a local Caddy
 : "${HTTP_WORKERS:=1}"
 : "${PEER_IP_HEADER:=}"
-: "${REFRESH_TOKEN_LIFETIME:=2d}"              # Rauthy default
+: "${REFRESH_TOKEN_LIFETIME:=30d}"             # pilots fly weeks apart; Rauthy's default is 2d
+: "${WEB_CLIENT_ID:=flightdeck-web}"
+: "${WEB_REDIRECT_URIS:=}"                     # space separated; empty = no web client
+: "${WEB_ORIGINS:=}"                           # space separated, for CORS on the token endpoint
 : "${S3_BUCKET:=}"                             # empty = local backups only
 : "${S3_REGION:=us-east-2}"
 : "${S3_URL:=https://s3.${S3_REGION}.amazonaws.com}"
@@ -90,4 +93,17 @@ export R_ADMIN_EMAIL="$ADMIN_EMAIL" R_SECRET_RAFT="$SECRET_RAFT" R_SECRET_API="$
     R_CLIENT_ID="$CLIENT_ID" R_CLIENT_NAME="$CLIENT_NAME" R_REDIRECT_URIS="$uris" R_FLOWS="$flows"
 render "$here/config.toml.tmpl" "$state/config.toml"
 render "$here/bootstrap/clients.json.tmpl" "$state/bootstrap/clients.json"
+if [ -n "$WEB_REDIRECT_URIS" ]; then
+    # Same settings as the app client; the relay accepts both ids (OIDC_AUDIENCE is a list).
+    python3 - "$state/bootstrap/clients.json" "$WEB_CLIENT_ID" "$WEB_REDIRECT_URIS" "$WEB_ORIGINS" <<'PY'
+import json, os, sys
+path, cid, uris, origins = sys.argv[1:]
+clients = json.load(open(path))
+web = dict(clients[0], id=cid, name="Flight Deck Web", redirect_uris=uris.split(),
+           allowed_origins=origins.split() or None)
+clients.append(web)
+fd = os.open(path, os.O_WRONLY | os.O_TRUNC, 0o600)
+os.write(fd, json.dumps(clients, indent=2).encode()); os.close(fd)
+PY
+fi
 echo "rendered $state/config.toml and $state/bootstrap/clients.json (issuer ${PUBLIC_SCHEME}://${PUB_URL}/auth/v1/)"

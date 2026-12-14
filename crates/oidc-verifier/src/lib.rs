@@ -34,8 +34,9 @@ pub struct OidcConfig {
     pub issuer: String,
     /// JWKS URL.
     pub jwks_url: String,
-    /// Required `aud` member (the app's client id).
-    pub audience: String,
+    /// Accepted `aud` values: one per client that may call (iPad app, web app, …). A token
+    /// passes when its `aud` contains any of them.
+    pub audiences: Vec<String>,
     /// Accepted signature algorithms.
     pub algorithms: Vec<Algorithm>,
     /// Clock skew allowance for `exp` / `nbf`.
@@ -49,7 +50,7 @@ impl fmt::Debug for OidcConfig {
         f.debug_struct("OidcConfig")
             .field("issuer", &self.issuer)
             .field("jwks_url", &self.jwks_url)
-            .field("audience", &self.audience)
+            .field("audiences", &self.audiences)
             .field("algorithms", &self.algorithms)
             .field("denied_subjects", &self.denied_subjects.len())
             .finish()
@@ -206,7 +207,10 @@ impl OidcVerifier {
         }
         let mut validation = Validation::new(alg);
         validation.set_issuer(&[self.config.issuer.as_str()]);
-        validation.set_audience(&[self.config.audience.as_str()]);
+        if self.config.audiences.is_empty() {
+            return Err(OidcFailure::Rejected);
+        }
+        validation.set_audience(&self.config.audiences);
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         validation.validate_nbf = true;
         validation.leeway = self.config.leeway_secs;
@@ -268,7 +272,7 @@ mod tests {
         let auth = OidcVerifier::new(OidcConfig {
             issuer: ISS.to_owned(),
             jwks_url: "http://127.0.0.1:9/jwks".to_owned(),
-            audience: AUD.to_owned(),
+            audiences: vec![AUD.to_owned(), "flightdeck-web".to_owned()],
             algorithms: vec![Algorithm::EdDSA],
             leeway_secs: 0,
             denied_subjects: denied.iter().map(|s| (*s).to_owned()).collect(),
@@ -313,6 +317,23 @@ mod tests {
                 subject: "user-1".into()
             })
         );
+    }
+
+    #[tokio::test]
+    async fn accepts_any_configured_audience() {
+        let f = fixture(&[]);
+        for aud in [
+            json!([AUD]),
+            json!("flightdeck-web"),
+            json!(["other", "flightdeck-web"]),
+        ] {
+            let t = token(
+                &f,
+                "k1",
+                json!({"iss": ISS, "aud": aud, "sub": "user-1", "exp": now() + 300}),
+            );
+            assert!(f.auth.authenticate(&headers(&t)).await.is_ok(), "aud {aud}");
+        }
     }
 
     #[tokio::test]
