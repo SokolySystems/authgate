@@ -82,11 +82,17 @@ pub enum OidcFailure {
 pub struct OidcSubject {
     /// Rauthy user id (`sub`).
     pub subject: String,
+    /// The account's email, only when the token marks it verified (`email_verified: true`).
+    pub verified_email: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Claims {
     sub: String,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    email_verified: Option<bool>,
 }
 
 struct KeyCache {
@@ -226,8 +232,13 @@ impl OidcVerifier {
         {
             return Err(OidcFailure::Revoked);
         }
+        let verified_email = match (data.claims.email, data.claims.email_verified) {
+            (Some(email), Some(true)) => Some(email),
+            _ => None,
+        };
         Ok(OidcSubject {
             subject: data.claims.sub,
+            verified_email,
         })
     }
 }
@@ -314,7 +325,8 @@ mod tests {
         assert_eq!(
             f.auth.authenticate(&headers(&t)).await,
             Ok(OidcSubject {
-                subject: "user-1".into()
+                subject: "user-1".into(),
+                verified_email: None
             })
         );
     }
@@ -334,6 +346,26 @@ mod tests {
             );
             assert!(f.auth.authenticate(&headers(&t)).await.is_ok(), "aud {aud}");
         }
+    }
+
+    #[tokio::test]
+    async fn email_only_when_verified() {
+        let f = fixture(&[]);
+        let base = json!({"iss": ISS, "aud": AUD, "sub": "u", "exp": now() + 300, "email": "a@example.test"});
+        let mut verified = base.clone();
+        verified["email_verified"] = json!(true);
+        let got = f
+            .auth
+            .authenticate(&headers(&token(&f, "k1", verified)))
+            .await
+            .unwrap();
+        assert_eq!(got.verified_email.as_deref(), Some("a@example.test"));
+        let got = f
+            .auth
+            .authenticate(&headers(&token(&f, "k1", base)))
+            .await
+            .unwrap();
+        assert_eq!(got.verified_email, None);
     }
 
     #[tokio::test]
