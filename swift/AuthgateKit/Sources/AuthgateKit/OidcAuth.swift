@@ -251,7 +251,13 @@ public actor OidcSession {
         refreshing = task
         defer { if epoch == started { refreshing = nil } }
         do {
-            let tokens = try await task.value
+            let tokens: OidcTokens
+            do {
+                tokens = try await task.value
+            } catch where epoch != started {
+                // signOut() cancelled this refresh: report "signed out", not CancellationError.
+                throw OidcError.notSignedIn
+            }
             // Signed out (or in again) while the request was in flight: drop the result.
             guard epoch == started else { throw OidcError.notSignedIn }
             // Rauthy rotates refresh tokens; keep the old one if none came back.
