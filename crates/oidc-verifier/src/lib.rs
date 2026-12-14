@@ -110,7 +110,10 @@ impl OidcVerifier {
         Self {
             config,
             http,
-            cache: RwLock::new(KeyCache { keys: HashMap::new(), fetched_at: None }),
+            cache: RwLock::new(KeyCache {
+                keys: HashMap::new(),
+                fetched_at: None,
+            }),
         }
     }
 
@@ -126,8 +129,12 @@ impl OidcVerifier {
     fn decode_jwks(jwks: &JwkSet) -> HashMap<String, (Algorithm, DecodingKey)> {
         let mut out = HashMap::new();
         for jwk in &jwks.keys {
-            let Some(kid) = jwk.common.key_id.clone() else { continue };
-            let Ok(key) = DecodingKey::from_jwk(jwk) else { continue };
+            let Some(kid) = jwk.common.key_id.clone() else {
+                continue;
+            };
+            let Ok(key) = DecodingKey::from_jwk(jwk) else {
+                continue;
+            };
             let alg = match &jwk.algorithm {
                 jsonwebtoken::jwk::AlgorithmParameters::OctetKeyPair(_) => Algorithm::EdDSA,
                 jsonwebtoken::jwk::AlgorithmParameters::RSA(_) => Algorithm::RS256,
@@ -140,7 +147,10 @@ impl OidcVerifier {
 
     async fn refresh(&self, force: bool) -> Result<(), OidcFailure> {
         let due = {
-            let cache = self.cache.read().map_err(|_| OidcFailure::KeysUnavailable)?;
+            let cache = self
+                .cache
+                .read()
+                .map_err(|_| OidcFailure::KeysUnavailable)?;
             match cache.fetched_at {
                 None => true,
                 Some(t) if force => t.elapsed() >= UNKNOWN_KID_REFETCH,
@@ -204,10 +214,17 @@ impl OidcVerifier {
             tracing::debug!(error = %err, "OIDC token rejected");
             OidcFailure::Rejected
         })?;
-        if self.config.denied_subjects.iter().any(|s| s == &data.claims.sub) {
+        if self
+            .config
+            .denied_subjects
+            .iter()
+            .any(|s| s == &data.claims.sub)
+        {
             return Err(OidcFailure::Revoked);
         }
-        Ok(OidcSubject { subject: data.claims.sub })
+        Ok(OidcSubject {
+            subject: data.claims.sub,
+        })
     }
 }
 
@@ -215,7 +232,10 @@ impl OidcVerifier {
 pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = raw.split_once(' ')?;
-    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim()).filter(|t| !t.is_empty())
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| token.trim())
+        .filter(|t| !t.is_empty())
 }
 
 #[cfg(test)]
@@ -254,7 +274,10 @@ mod tests {
             denied_subjects: denied.iter().map(|s| (*s).to_owned()).collect(),
         });
         auth.install_jwks(&jwks);
-        Fixture { auth, encoding: EncodingKey::from_ed_der(pkcs8.as_ref()) }
+        Fixture {
+            auth,
+            encoding: EncodingKey::from_ed_der(pkcs8.as_ref()),
+        }
     }
 
     fn token(f: &Fixture, kid: &str, claims: serde_json::Value) -> String {
@@ -265,7 +288,10 @@ mod tests {
 
     fn headers(token: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
-        h.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().expect("header"));
+        h.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("header"),
+        );
         h
     }
 
@@ -281,7 +307,12 @@ mod tests {
     async fn accepts_a_valid_token() {
         let f = fixture(&[]);
         let t = token(&f, "k1", good());
-        assert_eq!(f.auth.authenticate(&headers(&t)).await, Ok(OidcSubject { subject: "user-1".into() }));
+        assert_eq!(
+            f.auth.authenticate(&headers(&t)).await,
+            Ok(OidcSubject {
+                subject: "user-1".into()
+            })
+        );
     }
 
     #[tokio::test]
@@ -298,7 +329,11 @@ mod tests {
                 claims[k] = v.clone();
             }
             let t = token(&f, "k1", claims);
-            assert_eq!(f.auth.authenticate(&headers(&t)).await, Err(OidcFailure::Rejected), "{patch}");
+            assert_eq!(
+                f.auth.authenticate(&headers(&t)).await,
+                Err(OidcFailure::Rejected),
+                "{patch}"
+            );
         }
     }
 
@@ -307,8 +342,15 @@ mod tests {
         let f = fixture(&[]);
         let t = token(&f, "k-unknown", good());
         // The JWKS URL is unreachable, and the cache is too fresh to refetch anyway.
-        let err = f.auth.authenticate(&headers(&t)).await.expect_err("unknown kid");
-        assert!(matches!(err, OidcFailure::UnknownKey | OidcFailure::KeysUnavailable), "{err:?}");
+        let err = f
+            .auth
+            .authenticate(&headers(&t))
+            .await
+            .expect_err("unknown kid");
+        assert!(
+            matches!(err, OidcFailure::UnknownKey | OidcFailure::KeysUnavailable),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -316,18 +358,36 @@ mod tests {
         let f = fixture(&[]);
         let none = format!(
             "{}.{}.",
-            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, br#"{"alg":"none","kid":"k1"}"#),
-            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, good().to_string()),
+            base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                br#"{"alg":"none","kid":"k1"}"#
+            ),
+            base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                good().to_string()
+            ),
         );
-        assert_eq!(f.auth.authenticate(&headers(&none)).await, Err(OidcFailure::Rejected));
-        assert_eq!(f.auth.authenticate(&headers("not-a-jwt")).await, Err(OidcFailure::Rejected));
-        assert_eq!(f.auth.authenticate(&HeaderMap::new()).await, Err(OidcFailure::MissingToken));
+        assert_eq!(
+            f.auth.authenticate(&headers(&none)).await,
+            Err(OidcFailure::Rejected)
+        );
+        assert_eq!(
+            f.auth.authenticate(&headers("not-a-jwt")).await,
+            Err(OidcFailure::Rejected)
+        );
+        assert_eq!(
+            f.auth.authenticate(&HeaderMap::new()).await,
+            Err(OidcFailure::MissingToken)
+        );
     }
 
     #[tokio::test]
     async fn denied_subject_is_revoked() {
         let f = fixture(&["user-1"]);
         let t = token(&f, "k1", good());
-        assert_eq!(f.auth.authenticate(&headers(&t)).await, Err(OidcFailure::Revoked));
+        assert_eq!(
+            f.auth.authenticate(&headers(&t)).await,
+            Err(OidcFailure::Revoked)
+        );
     }
 }
