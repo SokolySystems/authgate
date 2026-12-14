@@ -1,0 +1,25 @@
+# authgate Rauthy — written by scripts/install-host.sh; edits here are overwritten.
+[Unit]
+Description=authgate identity provider (Rauthy)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=5
+# Image tag is pinned; upgrade with scripts/install-host.sh after changing RAUTHY_IMAGE.
+ExecStartPre=-/usr/bin/podman rm -f rauthy
+ExecStart=/usr/bin/podman run --rm --name rauthy \
+    --pull=never \
+    -p 127.0.0.1:8080:8080 \
+    --env-file /etc/authgate/container.env \
+    -v /etc/authgate/config.toml:/app/config.toml:ro \
+    -v /etc/authgate/bootstrap:/app/bootstrap:ro \
+    -v /var/lib/authgate:/app/data \
+    @@RAUTHY_IMAGE@@
+ExecStop=/usr/bin/podman stop -t 20 rauthy
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

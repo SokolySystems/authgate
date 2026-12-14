@@ -4,9 +4,9 @@ Our [Rauthy](https://github.com/sebadob/rauthy) identity provider (0.38.3, Apach
 sign-in, OIDC authorization code + PKCE for apps, EdDSA access tokens that API servers verify
 offline with `crates/oidc-verifier`.
 
-Status: **local instance only.** The production pieces (TLS proxy, service unit, mail, backups,
-restore drill, runbook) are not written yet; they depend on choices still open (auth domain, mail
-provider, backup target, host).
+Status: local run tested; production host scripts written but **not yet run on a real host**
+(waiting for the instance and the auth domain). S3 backup and restore are tested against real
+AWS S3 (see below).
 
 ## Files
 
@@ -17,6 +17,12 @@ provider, backup target, host).
   secrets once into `secrets.env` (0600) and reuses them
 - `scripts/run-local.sh` — runs the official image in a Lima VM on `127.0.0.1:$PORT`
 - `scripts/smoke-test.sh` — health, discovery, JWKS and (local only) a real token's shape
+- `scripts/install-host.sh` — install / re-apply on a Debian 13 host: podman, Caddy, systemd,
+  secrets generated on the host
+- `host/rauthy.service`, `host/Caddyfile.tmpl` — what install-host.sh writes
+- `scripts/restore-drill.sh` — restore an S3 backup into an empty instance, compare signing keys
+- `scripts/healthcheck.sh` — external check (health, issuer, JWKS, admin UI status)
+- `RUNBOOK.md` — install, upgrade, users, restore, keys
 
 Nothing rendered is ever committed: the state directory lives outside the repository.
 
@@ -56,3 +62,16 @@ callback). Never enable the password grant on a real deployment.
   authorize `/auth/v1/oidc/authorize`, token `/auth/v1/oidc/token`, logout `/auth/v1/oidc/logout`
 - access token header `alg: EdDSA`, `typ: at+jwt`; `aud` is the client id as a single string;
   `expires_in` 600; a refresh token is returned
+
+## Also checked (12-14)
+
+- Rauthy refuses unknown or misplaced config keys at start (`peer_ip_header_name` belongs in
+  `[access]`, not `[server]`).
+- Backup to AWS S3 (`s3_path_style = false`, bucket-only IAM key) works; restore from it into an
+  empty data directory (`HQL_BACKUP_RESTORE=s3:<name>`) brings back the same signing keys.
+
+## Not yet verified
+
+- `trusted_proxies = 10.88.0.1/32 127.0.0.1/32`: the source address Rauthy sees for Caddy's
+  requests through podman's port forward. install-host.sh's last step fails if it is wrong.
+- Passkey sign-in end to end on an iPad (needs the https host).

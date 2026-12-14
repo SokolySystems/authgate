@@ -23,6 +23,8 @@ vm nerdctl rm -f "$NAME" >/dev/null 2>&1 || true
 # Admin password reaches the container through an env file (0600), not the command line.
 envfile="$state/container.env"
 (umask 077; printf 'BOOTSTRAP_ADMIN_PASSWORD_PLAIN=%s\n' "$BOOTSTRAP_ADMIN_PASSWORD" > "$envfile")
+# EXTRA_ENV: extra container variables, one VAR=value per line (e.g. HQL_BACKUP_CRON for a backup test).
+[ -z "${EXTRA_ENV:-}" ] || printf '%s\n' "$EXTRA_ENV" >> "$envfile"
 vm sh -c "nerdctl run -d --name '$NAME' --restart unless-stopped \
     -p 127.0.0.1:$PORT:8080 \
     --env-file '$envfile' \

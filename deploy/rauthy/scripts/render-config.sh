@@ -24,6 +24,13 @@ state="${AUTHGATE_STATE:?set AUTHGATE_STATE to the state directory}"
 : "${CLIENT_NAME:=Flight Deck iPad}"
 : "${REDIRECT_URIS:=flightdeck://oauth/callback}"   # space separated
 : "${ALLOW_PASSWORD_GRANT:=0}"                 # 1 only for local token tests
+: "${TRUSTED_PROXIES:=}"                       # e.g. 127.0.0.1/32 behind a local Caddy
+: "${HTTP_WORKERS:=1}"
+: "${PEER_IP_HEADER:=}"
+: "${REFRESH_TOKEN_LIFETIME:=2d}"              # Rauthy default
+: "${S3_BUCKET:=}"                             # empty = local backups only
+: "${S3_REGION:=us-east-2}"
+: "${S3_URL:=https://s3.${S3_REGION}.amazonaws.com}"
 
 umask 077
 mkdir -p "$state/bootstrap"
@@ -42,6 +49,17 @@ fi
 # shellcheck disable=SC1090  # defines SECRET_RAFT, SECRET_API, ENC_KEY_ID, ENC_KEY
 . "$secrets"
 
+s3_block=""
+if [ -n "$S3_BUCKET" ]; then
+    : "${S3_KEY:?S3_BUCKET set: also set S3_KEY and S3_SECRET (or put them in secrets.env)}"
+    : "${S3_SECRET:?}"
+    s3_block="s3_url = \"$S3_URL\"\ns3_bucket = \"$S3_BUCKET\"\ns3_region = \"$S3_REGION\"\ns3_path_style = false\ns3_key = \"$S3_KEY\"\ns3_secret = \"$S3_SECRET\"\n"
+fi
+proxies=""
+if [ -n "$TRUSTED_PROXIES" ]; then
+    read -r -a proxy_list <<<"$TRUSTED_PROXIES"
+    proxies=$(printf '"%s", ' "${proxy_list[@]}"); proxies=${proxies%, }
+fi
 smtp_block=""
 [ -n "$SMTP_URL" ] && smtp_block="smtp_url = \"$SMTP_URL\"\n"
 read -r -a uri_list <<<"$REDIRECT_URIS"
@@ -56,7 +74,7 @@ src, dst = sys.argv[1], sys.argv[2]
 text = open(src).read()
 for k, v in os.environ.items():
     if k.startswith("R_"):
-        text = text.replace("@@" + k[2:] + "@@", v.encode().decode("unicode_escape") if k == "R_SMTP_BLOCK" else v)
+        text = text.replace("@@" + k[2:] + "@@", v.replace("\\n", "\n") if k in ("R_SMTP_BLOCK", "R_S3_BLOCK") else v)
 left = re.findall(r"@@[A-Z_]+@@", "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#")))
 if left:
     sys.exit(f"unfilled placeholder in {src}: {sorted(set(left))}")
@@ -67,6 +85,8 @@ PY
 export R_ADMIN_EMAIL="$ADMIN_EMAIL" R_SECRET_RAFT="$SECRET_RAFT" R_SECRET_API="$SECRET_API" \
     R_SMTP_BLOCK="$smtp_block" R_SMTP_FROM="$SMTP_FROM" R_ENC_KEY_ID="$ENC_KEY_ID" R_ENC_KEY="$ENC_KEY" \
     R_PUB_URL="$PUB_URL" R_PROXY_MODE="$PROXY_MODE" R_RP_ID="$RP_ID" R_RP_ORIGIN="$RP_ORIGIN" \
+    R_S3_BLOCK="$s3_block" R_TRUSTED_PROXIES="$proxies" R_HTTP_WORKERS="$HTTP_WORKERS" R_PEER_IP_HEADER="$PEER_IP_HEADER" \
+    R_REFRESH_TOKEN_LIFETIME="$REFRESH_TOKEN_LIFETIME" \
     R_CLIENT_ID="$CLIENT_ID" R_CLIENT_NAME="$CLIENT_NAME" R_REDIRECT_URIS="$uris" R_FLOWS="$flows"
 render "$here/config.toml.tmpl" "$state/config.toml"
 render "$here/bootstrap/clients.json.tmpl" "$state/bootstrap/clients.json"

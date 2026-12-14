@@ -3,6 +3,12 @@
 # filled from the environment and from secrets generated on this machine. Never commit the
 # rendered file.
 
+[access]
+# Rauthy refuses unknown keys: every key here must sit in the section Rauthy expects.
+# Header carrying the real client IP. Behind Cloudflare: "CF-Connecting-IP" (safe only when the
+# firewall admits Cloudflare alone on 443). Empty = X-Forwarded-For / X-Real-IP.
+peer_ip_header_name = "@@PEER_IP_HEADER@@"
+
 [bootstrap]
 # First admin account. Its password comes from BOOTSTRAP_ADMIN_PASSWORD_PLAIN (container env),
 # only on the very first start against an empty data directory.
@@ -14,7 +20,8 @@ node_id = 1
 nodes = ["1 localhost:8100 localhost:8200"]
 secret_raft = "@@SECRET_RAFT@@"
 secret_api = "@@SECRET_API@@"
-
+# Daily encrypted backup (Hiqlite, encrypted with encryption.key_active) to S3 when set.
+@@S3_BLOCK@@
 [email]
 # Leave smtp_url out until a mail provider exists: Rauthy refuses to start with smtp_url set
 # and no username (seen on 0.38.3).
@@ -28,12 +35,20 @@ key_active = "@@ENC_KEY_ID@@"
 [events]
 email = "@@ADMIN_EMAIL@@"
 
+[lifetimes]
+# Rauthy's default is 2d: an app unused for two days asks for sign-in again.
+refresh_token_lifetime = "@@REFRESH_TOKEN_LIFETIME@@"
+
 [server]
 # Local: scheme http, pub_url localhost:<port>. Behind a TLS proxy: scheme http inside,
 # pub_url = the public host, proxy_mode = true.
 scheme = "http"
 pub_url = "@@PUB_URL@@"
 proxy_mode = @@PROXY_MODE@@
+# Only requests from these addresses are accepted when proxy_mode = true (the local Caddy).
+trusted_proxies = [@@TRUSTED_PROXIES@@]
+# Rauthy sizes its thread pool from the host's cores; keep it small on a small VM.
+http_workers = @@HTTP_WORKERS@@
 
 [webauthn]
 # Passkeys are bound to rp_id; changing it later invalidates every registered passkey.
