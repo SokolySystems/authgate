@@ -1,0 +1,23 @@
+[package]
+name = "oidc-verifier"
+description = "Offline OIDC access-token verification against an issuer's JWKS"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+http = { workspace = true }
+jsonwebtoken = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+base64 = "0.22"
+chrono = "0.4"
+ring = "0.17"
+serde_json = { workspace = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
