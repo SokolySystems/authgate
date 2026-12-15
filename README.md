@@ -8,7 +8,8 @@ Sign-in for our apps, kept separate from any one product.
 - `swift/AuthgateKit` — Swift package for iOS/macOS apps: authorization code + PKCE S256,
   refresh token in the Keychain (this device only), one refresh at a time, and the
   `ASWebAuthenticationSession` browser step (passkey at the identity provider).
-- `deploy/rauthy` — our Rauthy identity provider: templates and a local run in a Lima VM
-  (production pieces to come).
+- `dev/rauthy` — a local Rauthy in a Lima VM for developing and testing the two libraries.
+
+The identity provider itself is deployed from `SokolySystems/infra-auth`.
 
 Design: pilot `.gid/docs/design-auth-rauthy.md` (local).
