@@ -21,10 +21,11 @@ public struct OidcSettings: Equatable, Sendable {
         self.scopes = scopes
     }
 
-    /// Rauthy's endpoints under the issuer (`…/oidc/authorize`, `…/oidc/token`, `…/oidc/logout`).
+    /// Rauthy's endpoints under the issuer (`…/oidc/authorize`, `…/oidc/token`, `…/oidc/token/revoke`, `…/oidc/logout`).
     /// Read from the discovery document in production; these are its documented paths.
     var authorizeEndpoint: URL { issuer.appendingPathComponent("oidc/authorize") }
     var tokenEndpoint: URL { issuer.appendingPathComponent("oidc/token") }
+    var revocationEndpoint: URL { issuer.appendingPathComponent("oidc/token/revoke") }
 }
 
 /// One sign-in attempt: the PKCE verifier and the `state` / `nonce` to check on return.
@@ -61,6 +62,45 @@ public struct OidcTokens: Equatable, Sendable {
     public let accessTokenExpiry: Date
     public let refreshToken: String?
     public let idToken: String?
+
+    public init(accessToken: String, accessTokenExpiry: Date, refreshToken: String?, idToken: String?) {
+        self.accessToken = accessToken
+        self.accessTokenExpiry = accessTokenExpiry
+        self.refreshToken = refreshToken
+        self.idToken = idToken
+    }
+}
+
+/// Serializable token snapshot persisted across cold launches so an unexpired access token can
+/// still be used without prematurely invoking a refresh token restricted by Rauthy's `nbf`.
+public struct OidcTokenSnapshot: Codable, Equatable, Sendable {
+    public let accessToken: String
+    public let accessTokenExpiry: Date
+    public let refreshToken: String?
+    public let idToken: String?
+
+    public init(accessToken: String, accessTokenExpiry: Date, refreshToken: String?, idToken: String?) {
+        self.accessToken = accessToken
+        self.accessTokenExpiry = accessTokenExpiry
+        self.refreshToken = refreshToken
+        self.idToken = idToken
+    }
+
+    init(_ tokens: OidcTokens) {
+        self.accessToken = tokens.accessToken
+        self.accessTokenExpiry = tokens.accessTokenExpiry
+        self.refreshToken = tokens.refreshToken
+        self.idToken = tokens.idToken
+    }
+
+    var tokens: OidcTokens {
+        OidcTokens(
+            accessToken: accessToken,
+            accessTokenExpiry: accessTokenExpiry,
+            refreshToken: refreshToken,
+            idToken: idToken
+        )
+    }
 }
 
 enum OidcPkce {
@@ -95,12 +135,15 @@ public struct OidcClient: Sendable {
         self.http = http
     }
 
-    public func makeAuthorizationRequest() -> OidcAuthorizationRequest {
+    public func makeAuthorizationRequest(
+        prompt: String? = nil,
+        extraQueryItems: [URLQueryItem] = []
+    ) -> OidcAuthorizationRequest {
         let verifier = OidcPkce.randomUrlSafe()
         let state = OidcPkce.randomUrlSafe(16)
         let nonce = OidcPkce.randomUrlSafe(16)
         var c = URLComponents(url: settings.authorizeEndpoint, resolvingAgainstBaseURL: false)!
-        c.queryItems = [
+        var items = [
             URLQueryItem(name: "response_type", value: "code"),
             URLQueryItem(name: "client_id", value: settings.clientId),
             URLQueryItem(name: "redirect_uri", value: settings.redirectUri.absoluteString),
@@ -110,6 +153,13 @@ public struct OidcClient: Sendable {
             URLQueryItem(name: "code_challenge", value: OidcPkce.challenge(for: verifier)),
             URLQueryItem(name: "code_challenge_method", value: "S256"),
         ]
+        if let prompt, !prompt.isEmpty {
+            items.append(URLQueryItem(name: "prompt", value: prompt))
+        }
+        for extra in extraQueryItems where !items.contains(where: { $0.name == extra.name }) {
+            items.append(extra)
+        }
+        c.queryItems = items
         return OidcAuthorizationRequest(url: c.url!, state: state, codeVerifier: verifier, nonce: nonce)
     }
 
@@ -141,6 +191,20 @@ public struct OidcClient: Sendable {
         ], now: now)
     }
 
+    /// Best-effort RFC 7009 token revocation so server-side refresh tokens end immediately on sign-out.
+    public func revoke(_ token: String, tokenTypeHint: String = "refresh_token") async {
+        var req = URLRequest(url: settings.revocationEndpoint)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Self.formEncode([
+            "token": token,
+            "token_type_hint": tokenTypeHint,
+            "client_id": settings.clientId,
+        ]).data(using: .utf8)
+        req.timeoutInterval = 5
+        _ = try? await http(req)
+    }
+
     private func tokenRequest(_ form: [String: String], now: Date) async throws -> OidcTokens {
         var req = URLRequest(url: settings.tokenEndpoint)
         req.httpMethod = "POST"
@@ -151,7 +215,10 @@ public struct OidcClient: Sendable {
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         guard (200...299).contains(status) else {
-            let msg = (obj["error_description"] as? String) ?? (obj["error"] as? String) ?? "HTTP \(status)"
+            let msg = (obj["error_description"] as? String)
+                ?? (obj["message"] as? String)
+                ?? (obj["error"] as? String)
+                ?? "HTTP \(status)"
             throw OidcError.tokenEndpoint(status: status, message: msg)
         }
         guard let access = obj["access_token"] as? String, !access.isEmpty else { throw OidcError.badTokenResponse }
@@ -179,15 +246,39 @@ public protocol OidcRefreshTokenStore: Sendable {
     func save(_ token: String?)
 }
 
-public struct KeychainRefreshTokenStore: OidcRefreshTokenStore {
+/// Optional extension allowing a store to also persist the full access+refresh snapshot.
+public protocol OidcTokenSnapshotStore: Sendable {
+    func loadSnapshot() -> OidcTokenSnapshot?
+    func saveSnapshot(_ snapshot: OidcTokenSnapshot?)
+}
+
+public struct KeychainRefreshTokenStore: OidcRefreshTokenStore, OidcTokenSnapshotStore {
     private let item: KeychainItem
+    private let snapshotItem: KeychainItem
     /// `service` scopes the item to one app / identity provider.
     public init(service: String, account: String = "oidc-refresh-token") {
         item = KeychainItem(service: service, account: account)
+        snapshotItem = KeychainItem(service: service, account: "\(account).snapshot")
     }
     public func load() -> String? { item.read().flatMap { String(data: $0, encoding: .utf8) } }
     public func save(_ token: String?) {
-        if let token { try? item.write(Data(token.utf8)) } else { item.delete() }
+        if let token {
+            try? item.write(Data(token.utf8))
+        } else {
+            item.delete()
+            snapshotItem.delete()
+        }
+    }
+    public func loadSnapshot() -> OidcTokenSnapshot? {
+        guard let data = snapshotItem.read() else { return nil }
+        return try? JSONDecoder().decode(OidcTokenSnapshot.self, from: data)
+    }
+    public func saveSnapshot(_ snapshot: OidcTokenSnapshot?) {
+        if let snapshot, let data = try? JSONEncoder().encode(snapshot) {
+            try? snapshotItem.write(data)
+        } else {
+            snapshotItem.delete()
+        }
     }
 }
 
@@ -207,9 +298,26 @@ public actor OidcSession {
     public init(client: OidcClient, store: any OidcRefreshTokenStore) {
         self.client = client
         self.store = store
+        if let snapshot = (store as? any OidcTokenSnapshotStore)?.loadSnapshot() {
+            let fallbackRefresh = store.load()
+            current = OidcTokens(
+                accessToken: snapshot.accessToken,
+                accessTokenExpiry: snapshot.accessTokenExpiry,
+                refreshToken: snapshot.refreshToken ?? fallbackRefresh,
+                idToken: snapshot.idToken
+            )
+        }
     }
 
-    public nonisolated var isSignedIn: Bool { store.load() != nil }
+    public nonisolated var isSignedIn: Bool {
+        if store.load() != nil {
+            return true
+        }
+        if let snapshot = (store as? any OidcTokenSnapshotStore)?.loadSnapshot() {
+            return snapshot.accessTokenExpiry > Date()
+        }
+        return false
+    }
 
     public func signedIn(with tokens: OidcTokens) {
         epoch &+= 1
@@ -219,21 +327,36 @@ public actor OidcSession {
     private func install(_ tokens: OidcTokens) {
         current = tokens
         if let r = tokens.refreshToken { store.save(r) }
+        (store as? any OidcTokenSnapshotStore)?.saveSnapshot(OidcTokenSnapshot(tokens))
     }
 
     public func signOut() {
+        let rtToRevoke = current?.refreshToken ?? store.load()
         epoch &+= 1
         current = nil
         refreshing?.cancel()
         refreshing = nil
         store.save(nil)
+        (store as? any OidcTokenSnapshotStore)?.saveSnapshot(nil)
+        if let rtToRevoke {
+            let client = client
+            Task { await client.revoke(rtToRevoke) }
+        }
     }
 
     /// Forgets the access token (the relay said 401) so the next request refreshes it.
     public func invalidateAccessToken() {
         if let t = current {
-            current = OidcTokens(accessToken: t.accessToken, accessTokenExpiry: .distantPast,
-                                 refreshToken: t.refreshToken, idToken: t.idToken)
+            let expired = OidcTokens(
+                accessToken: t.accessToken,
+                accessTokenExpiry: .distantPast,
+                refreshToken: t.refreshToken,
+                idToken: t.idToken
+            )
+            current = expired
+            (store as? any OidcTokenSnapshotStore)?.saveSnapshot(OidcTokenSnapshot(expired))
+        } else {
+            (store as? any OidcTokenSnapshotStore)?.saveSnapshot(nil)
         }
     }
 
