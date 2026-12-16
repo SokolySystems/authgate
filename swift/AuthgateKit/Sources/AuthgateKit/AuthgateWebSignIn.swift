@@ -3,18 +3,58 @@ import Foundation
 #if canImport(UIKit)
 import UIKit
 
-/// Runs the browser step of OIDC sign-in (`ASWebAuthenticationSession`): the identity provider's
-/// page asks for the passkey, then redirects to the app's callback scheme.
+/// Runs OIDC sign-in on UIKit platforms: attempts native platform passkey authentication
+/// (`ASAuthorizationController`) first, and falls back automatically to `ASWebAuthenticationSession`
+/// when the server or local authenticator defers to web login.
 @MainActor
 public final class AuthgateWebSignIn: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var session: ASWebAuthenticationSession?
+    private var passkeyController: AuthgatePasskeyController?
 
     override public init() {}
 
     /// Signs in and stores the session's tokens. Throws on cancel or failure.
-    /// Defaults to an ephemeral browser session + `prompt=login` so signing out requires a fresh
-    /// passkey authentication instead of silently reusing an earlier Safari SSO cookie.
+    /// When `preferNativePasskey` is true (default), attempts native passkey challenge ->
+    /// `ASAuthorizationController` -> authorize -> `/oidc/token` first, falling back to an
+    /// ephemeral `ASWebAuthenticationSession` + `prompt=login` when the server or authenticator
+    /// requests web fallback.
     public func signIn(
+        settings: OidcSettings,
+        into oidc: OidcSession,
+        prefersEphemeralWebBrowserSession: Bool = true,
+        prompt: String? = "login",
+        extraQueryItems: [URLQueryItem] = [],
+        preferNativePasskey: Bool = true
+    ) async throws {
+        if preferNativePasskey {
+            let passkeyClient = OidcPasskeyClient(settings: settings)
+            let controller = AuthgatePasskeyController()
+            passkeyController = controller
+            defer { passkeyController = nil }
+
+            let result = try await passkeyClient.signIn(
+                prompt: prompt,
+                extraQueryItems: extraQueryItems
+            ) { challenge in
+                try await controller.performAssertion(for: challenge)
+            }
+            if case let .signedIn(tokens) = result {
+                await oidc.signedIn(with: tokens)
+                return
+            }
+        }
+
+        try await signInWithWeb(
+            settings: settings,
+            into: oidc,
+            prefersEphemeralWebBrowserSession: prefersEphemeralWebBrowserSession,
+            prompt: prompt,
+            extraQueryItems: extraQueryItems
+        )
+    }
+
+    /// Runs the browser step of OIDC sign-in (`ASWebAuthenticationSession`) and exchanges the code.
+    public func signInWithWeb(
         settings: OidcSettings,
         into oidc: OidcSession,
         prefersEphemeralWebBrowserSession: Bool = true,
