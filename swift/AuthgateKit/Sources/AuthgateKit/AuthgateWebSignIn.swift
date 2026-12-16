@@ -12,9 +12,17 @@ public final class AuthgateWebSignIn: NSObject, ASWebAuthenticationPresentationC
     override public init() {}
 
     /// Signs in and stores the session's tokens. Throws on cancel or failure.
-    public func signIn(settings: OidcSettings, into oidc: OidcSession) async throws {
+    /// Defaults to an ephemeral browser session + `prompt=login` so signing out requires a fresh
+    /// passkey authentication instead of silently reusing an earlier Safari SSO cookie.
+    public func signIn(
+        settings: OidcSettings,
+        into oidc: OidcSession,
+        prefersEphemeralWebBrowserSession: Bool = true,
+        prompt: String? = "login",
+        extraQueryItems: [URLQueryItem] = []
+    ) async throws {
         let client = OidcClient(settings: settings)
-        let request = client.makeAuthorizationRequest()
+        let request = client.makeAuthorizationRequest(prompt: prompt, extraQueryItems: extraQueryItems)
         let callback: URL = try await withCheckedThrowingContinuation { cont in
             let scheme = settings.redirectUri.scheme ?? ""
             let done: ASWebAuthenticationSession.CompletionHandler = { url, error in
@@ -26,8 +34,7 @@ public final class AuthgateWebSignIn: NSObject, ASWebAuthenticationPresentationC
             } else {
                 s = ASWebAuthenticationSession(url: request.url, callbackURLScheme: scheme, completionHandler: done)
             }
-            // Keep Safari's Rauthy session, so a later sign-in is one Face ID.
-            s.prefersEphemeralWebBrowserSession = false
+            s.prefersEphemeralWebBrowserSession = prefersEphemeralWebBrowserSession
             s.presentationContextProvider = self
             session = s
             s.start()

@@ -97,4 +97,76 @@ struct OidcAuthTests {
         await #expect(throws: OidcError.notSignedIn) { try await session.accessToken() }
         #expect(store.token == nil)
     }
+
+    final class SnapshotMemoryStore: OidcRefreshTokenStore, OidcTokenSnapshotStore, @unchecked Sendable {
+        var token: String?
+        var snapshot: OidcTokenSnapshot?
+        func load() -> String? { token }
+        func save(_ token: String?) {
+            self.token = token
+            if token == nil { snapshot = nil }
+        }
+        func loadSnapshot() -> OidcTokenSnapshot? { snapshot }
+        func saveSnapshot(_ snapshot: OidcTokenSnapshot?) { self.snapshot = snapshot }
+    }
+
+    @Test("Cold restart reuses unexpired access token snapshot without hitting refresh_token")
+    func coldRestartReusesAccessTokenSnapshot() async throws {
+        let refreshCalls = Counter()
+        let revokePaths = Counter()
+        let store = SnapshotMemoryStore()
+        let client = OidcClient(settings: Self.settings) { req in
+            if req.url?.path.hasSuffix("/oidc/token/revoke") == true {
+                _ = await revokePaths.bump()
+                return (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            _ = await refreshCalls.bump()
+            return Self.tokenResponse(["access_token": "refreshed", "expires_in": 600, "refresh_token": "r2"])
+        }
+
+        let firstSession = OidcSession(client: client, store: store)
+        await firstSession.signedIn(with: OidcTokens(
+            accessToken: "persisted-a0",
+            accessTokenExpiry: Date().addingTimeInterval(600),
+            refreshToken: "r0",
+            idToken: "id0"
+        ))
+        #expect(store.snapshot?.accessToken == "persisted-a0")
+
+        // Simulate app relaunch with a fresh OidcSession backed by the same Keychain store.
+        let relaunched = OidcSession(client: client, store: store)
+        #expect(relaunched.isSignedIn)
+        let reused = try await relaunched.accessToken()
+        #expect(reused == "persisted-a0")
+        #expect(await refreshCalls.n == 0)
+
+        // Signing out clears both refresh token & snapshot and fires revocation.
+        await relaunched.signOut()
+        #expect(!relaunched.isSignedIn)
+        #expect(store.token == nil)
+        #expect(store.snapshot == nil)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(await revokePaths.n == 1)
+    }
+
+    @Test("Rauthy JSON message field and prompt/extraQueryItems are preserved")
+    func rauthyMessageAndAuthorizeExtras() async throws {
+        let req = OidcClient(settings: Self.settings).makeAuthorizationRequest(
+            prompt: "login",
+            extraQueryItems: [URLQueryItem(name: "passkey", value: "auto")]
+        )
+        let items = Dictionary(
+            uniqueKeysWithValues: (URLComponents(url: req.url, resolvingAgainstBaseURL: false)?.queryItems ?? [])
+                .map { ($0.name, $0.value ?? "") }
+        )
+        #expect(items["prompt"] == "login")
+        #expect(items["passkey"] == "auto")
+
+        let client = OidcClient(settings: Self.settings) { _ in
+            Self.tokenResponse(["error": "invalid_grant", "message": "JwtTokenNotValidYet"], status: 400)
+        }
+        await #expect(throws: OidcError.tokenEndpoint(status: 400, message: "JwtTokenNotValidYet")) {
+            try await client.refresh("r0")
+        }
+    }
 }
