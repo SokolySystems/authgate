@@ -26,6 +26,8 @@ public struct OidcSettings: Equatable, Sendable {
     var authorizeEndpoint: URL { issuer.appendingPathComponent("oidc/authorize") }
     var tokenEndpoint: URL { issuer.appendingPathComponent("oidc/token") }
     var revocationEndpoint: URL { issuer.appendingPathComponent("oidc/token/revoke") }
+    var passkeyChallengeEndpoint: URL { issuer.appendingPathComponent("oidc/passkey/challenge") }
+    var passkeyAuthorizeEndpoint: URL { issuer.appendingPathComponent("oidc/passkey/authorize") }
 }
 
 /// One sign-in attempt: the PKCE verifier and the `state` / `nonce` to check on return.
@@ -120,10 +122,25 @@ enum OidcPkce {
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
     }
+
+    static func base64UrlDecode(_ string: String) -> Data? {
+        var s = string
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = s.count % 4
+        if rem == 1 { return nil }
+        if rem > 0 {
+            s += String(repeating: "=", count: 4 - rem)
+        }
+        return Data(base64Encoded: s)
+    }
 }
 
 /// Builds sign-in requests and talks to the token endpoint. Stateless; `OidcSession` keeps tokens.
 public struct OidcClient: Sendable {
+    public static let defaultUserAgent = "AuthgateKit/1.0 (Apple; OIDC)"
+
     public let settings: OidcSettings
     private let http: @Sendable (URLRequest) async throws -> (Data, URLResponse)
 
@@ -196,6 +213,7 @@ public struct OidcClient: Sendable {
         var req = URLRequest(url: settings.revocationEndpoint)
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue(Self.defaultUserAgent, forHTTPHeaderField: "User-Agent")
         req.httpBody = Self.formEncode([
             "token": token,
             "token_type_hint": tokenTypeHint,
@@ -209,6 +227,7 @@ public struct OidcClient: Sendable {
         var req = URLRequest(url: settings.tokenEndpoint)
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue(Self.defaultUserAgent, forHTTPHeaderField: "User-Agent")
         req.httpBody = Self.formEncode(form).data(using: .utf8)
         req.timeoutInterval = 20
         let (data, response) = try await http(req)

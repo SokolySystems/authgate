@@ -1,3 +1,4 @@
+import AuthenticationServices
 import Foundation
 import Testing
 @testable import AuthgateKit
@@ -168,5 +169,233 @@ struct OidcAuthTests {
         await #expect(throws: OidcError.tokenEndpoint(status: 400, message: "JwtTokenNotValidYet")) {
             try await client.refresh("r0")
         }
+    }
+
+    @Test("OidcClient attaches non-empty User-Agent to token and revoke requests")
+    func oidcClientSendsUserAgent() async throws {
+        let userAgents = RequestUserAgents()
+        let client = OidcClient(settings: Self.settings) { req in
+            await userAgents.record(req.url?.path ?? "", req.value(forHTTPHeaderField: "User-Agent"))
+            if req.url?.path.hasSuffix("/oidc/token/revoke") == true {
+                return (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            return Self.tokenResponse(["access_token": "a1", "expires_in": 600, "refresh_token": "r1"])
+        }
+        _ = try await client.refresh("r0")
+        await client.revoke("r1")
+
+        let recorded = await userAgents.entries
+        #expect(recorded.count == 2)
+        for (_, ua) in recorded {
+            #expect(ua?.isEmpty == false)
+        }
+    }
+
+    @Test("Native passkey challenge + authorize happy path exchanges S256 code and sends User-Agent")
+    func passkeyHappyPath() async throws {
+        let requests = RecordedRequests()
+        let challengeBytes = Data([0x01, 0x02, 0x03, 0x04, 0x05, 0xFF, 0xFE])
+        let challengeB64Url = OidcPkce.base64Url(challengeBytes)
+        let credId = OidcPkce.base64Url(Data([0xAA, 0xBB, 0xCC, 0xDD]))
+        let authData = OidcPkce.base64Url(Data([0x10, 0x20, 0x30]))
+        let clientData = OidcPkce.base64Url(Data(#"{"type":"webauthn.get"}"#.utf8))
+        let signature = OidcPkce.base64Url(Data([0x99, 0x88, 0x77]))
+        let userHandle = OidcPkce.base64Url(Data([0x42, 0x43]))
+
+        let issuerNoTrailingSlash = OidcSettings(
+            issuer: URL(string: "https://auth.example.test/auth/v1")!,
+            clientId: "flightdeck-ipad",
+            redirectUri: URL(string: "flightdeck://oauth/callback")!
+        )
+        let passkeyClient = OidcPasskeyClient(settings: issuerNoTrailingSlash) { req in
+            await requests.record(req)
+            let path = req.url?.path ?? ""
+            if path == "/auth/v1/oidc/passkey/challenge" {
+                let json: [String: Any] = [
+                    "auth_session": "sess-123",
+                    "public_key": [
+                        "challenge": challengeB64Url,
+                        "rpId": "auth.example.test",
+                        "allowCredentials": [
+                            ["id": credId, "type": "public-key"],
+                        ],
+                        "userVerification": "required",
+                    ],
+                ]
+                return (try! JSONSerialization.data(withJSONObject: json), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            if path == "/auth/v1/oidc/passkey/authorize" {
+                let bodyObj = try! JSONSerialization.jsonObject(with: req.httpBody ?? Data()) as! [String: Any]
+                let state = bodyObj["state"] as! String
+                return (
+                    try! JSONSerialization.data(withJSONObject: [
+                        "authorization_code": "pk-code-1",
+                        "state": state,
+                    ]),
+                    HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                )
+            }
+            if path == "/auth/v1/oidc/token" {
+                return Self.tokenResponse([
+                    "access_token": "native-access",
+                    "expires_in": 900,
+                    "refresh_token": "native-refresh",
+                    "id_token": "native-id",
+                ])
+            }
+            Issue.record("Unexpected path: \(path)")
+            return (Data(), HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!)
+        }
+
+        let result = try await passkeyClient.signIn { challenge in
+            #expect(challenge.authSession == "sess-123")
+            #expect(challenge.rpId == "auth.example.test")
+            #expect(challenge.challenge == challengeB64Url)
+            #expect(OidcPkce.base64UrlDecode(challenge.challenge) == challengeBytes)
+            #expect(challenge.allowCredentials == [OidcPasskeyAllowCredential(id: credId, type: "public-key")])
+            #expect(challenge.userVerification == "required")
+            return OidcPasskeyAssertion(
+                credentialId: credId,
+                authenticatorData: authData,
+                clientDataJSON: clientData,
+                signature: signature,
+                userHandle: userHandle
+            )
+        }
+
+        guard case let .signedIn(tokens) = result else {
+            Issue.record("Expected .signedIn, got \(result)")
+            return
+        }
+        #expect(tokens.accessToken == "native-access")
+        #expect(tokens.refreshToken == "native-refresh")
+        #expect(tokens.idToken == "native-id")
+
+        let all = await requests.all
+        #expect(all.count == 3)
+        #expect(all.map { $0.url?.absoluteString } == [
+            "https://auth.example.test/auth/v1/oidc/passkey/challenge",
+            "https://auth.example.test/auth/v1/oidc/passkey/authorize",
+            "https://auth.example.test/auth/v1/oidc/token",
+        ])
+        for req in all {
+            let ua = req.value(forHTTPHeaderField: "User-Agent") ?? ""
+            #expect(!ua.isEmpty)
+        }
+
+        let challengeBody = try #require(JSONSerialization.jsonObject(with: all[0].httpBody ?? Data()) as? [String: Any])
+        #expect(challengeBody["client_id"] as? String == "flightdeck-ipad")
+
+        let authorizeBody = try #require(JSONSerialization.jsonObject(with: all[1].httpBody ?? Data()) as? [String: Any])
+        #expect(authorizeBody["auth_session"] as? String == "sess-123")
+        #expect(authorizeBody["client_id"] as? String == "flightdeck-ipad")
+        #expect(authorizeBody["redirect_uri"] as? String == "flightdeck://oauth/callback")
+        #expect(authorizeBody["code_challenge_method"] as? String == "S256")
+        #expect(authorizeBody["scope"] as? String == "openid email")
+        let sentChallenge = try #require(authorizeBody["code_challenge"] as? String)
+        let sentCred = try #require(authorizeBody["credential"] as? [String: Any])
+        #expect(sentCred["id"] as? String == credId)
+        #expect(sentCred["rawId"] as? String == credId)
+        #expect(sentCred["type"] as? String == "public-key")
+        let sentResponse = try #require(sentCred["response"] as? [String: Any])
+        for field in [sentCred["id"] as? String, sentResponse["authenticatorData"] as? String, sentResponse["clientDataJSON"] as? String, sentResponse["signature"] as? String, sentResponse["userHandle"] as? String] {
+            let value = try #require(field)
+            #expect(!value.contains("=") && !value.contains("+") && !value.contains("/"))
+        }
+
+        let tokenBodyStr = String(data: all[2].httpBody ?? Data(), encoding: .utf8) ?? ""
+        let tokenParams = Dictionary(
+            uniqueKeysWithValues: tokenBodyStr.split(separator: "&").compactMap { pair -> (String, String)? in
+                let parts = pair.split(separator: "=", maxSplits: 1)
+                guard parts.count == 2 else { return nil }
+                return (String(parts[0]), String(parts[1]).removingPercentEncoding ?? String(parts[1]))
+            }
+        )
+        #expect(tokenParams["grant_type"] == "authorization_code")
+        #expect(tokenParams["code"] == "pk-code-1")
+        let verifier = try #require(tokenParams["code_verifier"])
+        #expect(OidcPkce.challenge(for: verifier) == sentChallenge)
+    }
+
+    @Test("Authorize returning redirect_to_web falls back cleanly to web")
+    func passkeyAuthorizeRedirectToWebFallback() async throws {
+        let client = OidcPasskeyClient(settings: Self.settings) { req in
+            if req.url?.path == "/auth/v1/oidc/passkey/challenge" {
+                let json: [String: Any] = [
+                    "auth_session": "sess-456",
+                    "public_key": [
+                        "challenge": OidcPkce.base64Url(Data([1, 2, 3])),
+                        "rpId": "auth.example.test",
+                    ],
+                ]
+                return (try! JSONSerialization.data(withJSONObject: json), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            if req.url?.path == "/auth/v1/oidc/passkey/authorize" {
+                let json: [String: Any] = ["redirect_to_web": "https://auth.example.test/auth/v1/oidc/authorize"]
+                return (try! JSONSerialization.data(withJSONObject: json), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            Issue.record("Token endpoint should not be called on redirect_to_web")
+            return (Data(), HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!)
+        }
+
+        let result = try await client.signIn { _ in
+            OidcPasskeyAssertion(
+                credentialId: "Y3JlZA",
+                authenticatorData: "YXV0aA",
+                clientDataJSON: "Y2xpZW50",
+                signature: "c2ln"
+            )
+        }
+        #expect(result == .fallbackToWeb)
+    }
+
+    @Test("Challenge HTTP 404 / 501 / redirect_to_web and non-canceled ASAuthorizationError fall back to web")
+    func passkeyChallengeFallbacks() async throws {
+        for status in [404, 405, 501] {
+            let client = OidcPasskeyClient(settings: Self.settings) { req in
+                (Data("{}".utf8), HTTPURLResponse(url: req.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+            }
+            let result = try await client.signIn { _ in
+                Issue.record("Assertion should not run when challenge returns \(status)")
+                throw ASAuthorizationError(.canceled)
+            }
+            #expect(result == .fallbackToWeb)
+        }
+
+        let redirectBoolClient = OidcPasskeyClient(settings: Self.settings) { req in
+            let data = try! JSONSerialization.data(withJSONObject: ["redirect_to_web": true])
+            return (data, HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        #expect(try await redirectBoolClient.signIn { _ in throw ASAuthorizationError(.canceled) } == .fallbackToWeb)
+
+        let challengeClient = OidcPasskeyClient(settings: Self.settings) { req in
+            let json: [String: Any] = [
+                "auth_session": "sess-789",
+                "public_key": [
+                    "challenge": "AQID==",
+                    "rp_id": "auth.example.test",
+                ],
+            ]
+            return (try! JSONSerialization.data(withJSONObject: json), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        #expect(try await challengeClient.signIn { _ in throw ASAuthorizationError(.failed) } == .fallbackToWeb)
+
+        await #expect(throws: ASAuthorizationError.self) {
+            _ = try await challengeClient.signIn { _ in throw ASAuthorizationError(.canceled) }
+        }
+    }
+}
+
+private actor RequestUserAgents {
+    var entries: [(String, String?)] = []
+    func record(_ path: String, _ ua: String?) {
+        entries.append((path, ua))
+    }
+}
+
+private actor RecordedRequests {
+    var all: [URLRequest] = []
+    func record(_ request: URLRequest) {
+        all.append(request)
     }
 }
