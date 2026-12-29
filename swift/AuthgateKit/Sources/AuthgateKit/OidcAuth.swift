@@ -80,19 +80,27 @@ public struct OidcTokenSnapshot: Codable, Equatable, Sendable {
     public let accessTokenExpiry: Date
     public let refreshToken: String?
     public let idToken: String?
+    /// When the tokens arrived, by the clock of this device.
+    public let receivedAt: Date?
 
-    public init(accessToken: String, accessTokenExpiry: Date, refreshToken: String?, idToken: String?) {
+    public init(
+        accessToken: String, accessTokenExpiry: Date, refreshToken: String?, idToken: String?, receivedAt: Date? = nil
+    ) {
         self.accessToken = accessToken
         self.accessTokenExpiry = accessTokenExpiry
         self.refreshToken = refreshToken
         self.idToken = idToken
+        self.receivedAt = receivedAt
     }
 
-    init(_ tokens: OidcTokens) {
-        self.accessToken = tokens.accessToken
-        self.accessTokenExpiry = tokens.accessTokenExpiry
-        self.refreshToken = tokens.refreshToken
-        self.idToken = tokens.idToken
+    init(_ tokens: OidcTokens, receivedAt: Date?) {
+        self.init(
+            accessToken: tokens.accessToken,
+            accessTokenExpiry: tokens.accessTokenExpiry,
+            refreshToken: tokens.refreshToken,
+            idToken: tokens.idToken,
+            receivedAt: receivedAt
+        )
     }
 
     var tokens: OidcTokens {
@@ -134,6 +142,25 @@ enum OidcPkce {
             s += String(repeating: "=", count: 4 - rem)
         }
         return Data(base64Encoded: s)
+    }
+}
+
+/// The part of a refresh token that says when it may be used for the first time.
+enum OidcRefreshWindow {
+    /// Seconds between issue and first use (`nbf` - `iat`), or nil for a token that is not a JWT or names
+    /// no such time. The difference holds on a device whose clock is wrong; `nbf` alone does not.
+    static func wait(of refreshToken: String) -> TimeInterval? {
+        let parts = refreshToken.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              let payload = OidcPkce.base64UrlDecode(String(parts[1])),
+              let claims = try? JSONDecoder().decode(Claims.self, from: payload)
+        else { return nil }
+        return claims.nbf - claims.iat
+    }
+
+    private struct Claims: Decodable {
+        let nbf: TimeInterval
+        let iat: TimeInterval
     }
 }
 
@@ -302,11 +329,15 @@ public struct KeychainRefreshTokenStore: OidcRefreshTokenStore, OidcTokenSnapsho
 }
 
 /// Holds the session: refreshes the access token only when it is about to expire, one refresh at
-/// a time (Rauthy deletes a used refresh token, so two parallel refreshes would sign the user out).
+/// a time (Rauthy deletes a used refresh token, so two parallel refreshes would sign the user out),
+/// and never before the refresh token is valid (Rauthy takes that for a stolen token and ends the
+/// session).
 public actor OidcSession {
     private let client: OidcClient
     private let store: any OidcRefreshTokenStore
     private var current: OidcTokens?
+    /// When `current` arrived. Its refresh token is valid only some time after that.
+    private var receivedAt: Date?
     private var refreshing: Task<OidcTokens, Error>?
     /// Bumped by every sign-in and sign-out: a refresh that started before one must not write
     /// its (rotated) refresh token back afterwards.
@@ -325,6 +356,7 @@ public actor OidcSession {
                 refreshToken: snapshot.refreshToken ?? fallbackRefresh,
                 idToken: snapshot.idToken
             )
+            receivedAt = snapshot.receivedAt
         }
     }
 
@@ -338,21 +370,23 @@ public actor OidcSession {
         return false
     }
 
-    public func signedIn(with tokens: OidcTokens) {
+    public func signedIn(with tokens: OidcTokens, now: Date = Date()) {
         epoch &+= 1
-        install(tokens)
+        install(tokens, receivedAt: now)
     }
 
-    private func install(_ tokens: OidcTokens) {
+    private func install(_ tokens: OidcTokens, receivedAt: Date) {
         current = tokens
+        self.receivedAt = receivedAt
         if let r = tokens.refreshToken { store.save(r) }
-        (store as? any OidcTokenSnapshotStore)?.saveSnapshot(OidcTokenSnapshot(tokens))
+        (store as? any OidcTokenSnapshotStore)?.saveSnapshot(OidcTokenSnapshot(tokens, receivedAt: receivedAt))
     }
 
     public func signOut() {
         let rtToRevoke = current?.refreshToken ?? store.load()
         epoch &+= 1
         current = nil
+        receivedAt = nil
         refreshing?.cancel()
         refreshing = nil
         store.save(nil)
@@ -363,7 +397,9 @@ public actor OidcSession {
         }
     }
 
-    /// Forgets the access token (the relay said 401) so the next request refreshes it.
+    /// Marks the access token as expired (the relay said 401), so it is refreshed as soon as the
+    /// refresh token is valid. Until then requests keep using it: the relay may take it again, and
+    /// a relay that does not is no reason to lose the session.
     public func invalidateAccessToken() {
         if let t = current {
             let expired = OidcTokens(
@@ -373,23 +409,37 @@ public actor OidcSession {
                 idToken: t.idToken
             )
             current = expired
-            (store as? any OidcTokenSnapshotStore)?.saveSnapshot(OidcTokenSnapshot(expired))
+            (store as? any OidcTokenSnapshotStore)?.saveSnapshot(OidcTokenSnapshot(expired, receivedAt: receivedAt))
         } else {
             (store as? any OidcTokenSnapshotStore)?.saveSnapshot(nil)
         }
     }
 
+    /// Whether the refresh token is not valid yet. A clock that was set back to before the tokens
+    /// arrived says nothing about their age, so it does not hold the refresh back.
+    private func isTooEarlyToRefresh(_ tokens: OidcTokens, now: Date) -> Bool {
+        guard let receivedAt, let wait = tokens.refreshToken.flatMap(OidcRefreshWindow.wait) else { return false }
+        let age = now.timeIntervalSince(receivedAt)
+        return age >= 0 && age < wait
+    }
+
+    /// The statuses that mean "later", not "this refresh token is dead": request timeout, too early,
+    /// too many requests.
+    private static let temporaryStatuses: Set<Int> = [408, 425, 429]
+
     /// A valid access token, refreshing if needed. `force` refreshes even if the current one looks
-    /// valid (after a 401).
+    /// valid (after a 401), but not before the refresh token is valid.
     public func accessToken(now: Date = Date(), force: Bool = false) async throws -> String {
-        if !force, let t = current, t.accessTokenExpiry.timeIntervalSince(now) > Self.refreshMargin {
-            return t.accessToken
+        if let t = current {
+            let isFresh = !force && t.accessTokenExpiry.timeIntervalSince(now) > Self.refreshMargin
+            if isFresh || isTooEarlyToRefresh(t, now: now) { return t.accessToken }
         }
         if let task = refreshing { return try await task.value.accessToken }
         guard let refreshToken = current?.refreshToken ?? store.load() else { throw OidcError.notSignedIn }
         let client = client
         let task = Task { try await client.refresh(refreshToken, now: now) }
         let started = epoch
+        let sent = ContinuousClock.now
         refreshing = task
         defer { if epoch == started { refreshing = nil } }
         do {
@@ -407,9 +457,12 @@ public actor OidcSession {
                 accessToken: tokens.accessToken, accessTokenExpiry: tokens.accessTokenExpiry,
                 refreshToken: tokens.refreshToken ?? refreshToken, idToken: tokens.idToken
             )
-            install(kept)
+            // The server issued the tokens after `now`, by up to the time the request took.
+            let took = sent.duration(to: .now) / .seconds(1)
+            install(kept, receivedAt: now.addingTimeInterval(took))
             return kept.accessToken
-        } catch let OidcError.tokenEndpoint(status, _) where (400...499).contains(status) {
+        } catch let OidcError.tokenEndpoint(status, _)
+            where (400...499).contains(status) && !Self.temporaryStatuses.contains(status) {
             // The refresh token is dead (expired, revoked, or the user was disabled).
             if epoch == started { signOut() }
             throw OidcError.notSignedIn
